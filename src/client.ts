@@ -29,9 +29,14 @@ export class WaelioCollection {
   }
 
   private initSSE() {
-    if (typeof window === 'undefined' || !window.EventSource) return;
+    if (
+      typeof globalThis === 'undefined' ||
+      typeof globalThis.EventSource !== 'function'
+    ) {
+      return;
+    }
 
-    this.eventSource = new EventSource(`${this.dbUrl}/events`);
+    this.eventSource = new globalThis.EventSource(`${this.dbUrl}/events`);
     this.eventSource.onmessage = (event) => {
       if (event.data === 'connected') return;
       try {
@@ -44,6 +49,13 @@ export class WaelioCollection {
         console.error('[@waelio/data] SSE parse error', err);
       }
     };
+  }
+
+  public close() {
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
   }
 
   private initMessaging() {
@@ -88,7 +100,9 @@ export class WaelioCollection {
     if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
     if (body) headers['Content-Type'] = 'application/json';
 
-    const res = await fetch(`${this.dbUrl}/${this.collectionName}/${path}`, {
+    const encodedCollection = encodeURIComponent(this.collectionName);
+    const encodedPath = path ? `/${encodeURIComponent(path)}` : '';
+    const res = await fetch(`${this.dbUrl}/${encodedCollection}${encodedPath}`, {
       method,
       headers,
       body: body ? JSON.stringify(body) : undefined

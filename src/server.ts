@@ -1,4 +1,5 @@
 import http from 'node:http'
+import fs from 'node:fs'
 import crypto from 'node:crypto'
 import path from 'node:path'
 import Database, { type DatabaseOptions } from './Database'
@@ -156,7 +157,13 @@ export function createServer(options: ServerOptions = {}) {
         return
       }
 
-      if (fileKey.includes('..') || fileKey.startsWith('/')) {
+      if (
+        fileKey.includes('..') ||
+        fileKey.startsWith('/') ||
+        fileKey.includes('\\') ||
+        fileKey.includes('\0') ||
+        /^[a-zA-Z]:/.test(fileKey)
+      ) {
         sendJSON(res, 400, {
           error: 'Invalid file key: Directory traversal not allowed',
         })
@@ -273,12 +280,27 @@ export function createServer(options: ServerOptions = {}) {
 
 export default createServer
 
-// Allow running directly
-if (
-  typeof process !== 'undefined' &&
-  process.argv[1] &&
-  process.argv[1].endsWith('server.ts')
-) {
+function resolveRealPath(filePath: string): string {
+  try {
+    return fs.realpathSync(filePath)
+  } catch {
+    return path.resolve(filePath)
+  }
+}
+
+function isDirectExecution(): boolean {
+  if (typeof process === 'undefined' || !process.argv[1]) return false
+  if (typeof require !== 'undefined' && typeof module !== 'undefined') {
+    return require.main === module
+  }
+  if (typeof __filename === 'string') {
+    return resolveRealPath(process.argv[1]) === resolveRealPath(__filename)
+  }
+  return false
+}
+
+// Allow running directly (works across CJS, ESM, tsx, Windows, macOS, and Linux)
+if (isDirectExecution()) {
   const token = process.env.DB_TOKEN
   const port = parseInt(process.env.DB_PORT || '3714', 10)
   const host = process.env.DB_HOST || '127.0.0.1'

@@ -81,6 +81,10 @@ var Database = class extends import_node_events.EventEmitter {
     this._data = this._nullProtoData(parsed);
   }
   _save() {
+    const dir = import_node_path.default.dirname(this._filePath);
+    if (!import_node_fs.default.existsSync(dir)) {
+      import_node_fs.default.mkdirSync(dir, { recursive: true });
+    }
     const json = JSON.stringify(this._data, null, 2);
     const content = this._encryptionKey ? this._encrypt(json) : json;
     import_node_fs.default.writeFileSync(this._filePath, content, "utf8");
@@ -100,7 +104,7 @@ var Database = class extends import_node_events.EventEmitter {
     return iv.toString("hex") + ":" + encrypted.toString("hex");
   }
   _decrypt(text) {
-    const [ivHex, dataHex] = text.split(":");
+    const [ivHex, dataHex] = text.trim().split(":");
     const iv = Buffer.from(ivHex, "hex");
     const decipher = import_node_crypto.default.createDecipheriv(
       "aes-256-cbc",
@@ -196,13 +200,18 @@ var FileStore = class extends import_node_events2.EventEmitter {
     }
   }
   _validateKey(key) {
-    if (!key || typeof key !== "string" || key.includes("..") || key.startsWith("/")) {
+    if (!key || typeof key !== "string" || key.includes("\0") || key.includes("..") || key.includes("\\") || key.startsWith("/") || /^[a-zA-Z]:/.test(key) || import_node_path2.default.isAbsolute(key)) {
       throw new Error(`Invalid file key: ${key}`);
     }
   }
   _getFilePath(key) {
     this._validateKey(key);
-    return import_node_path2.default.join(this._storageDir, key);
+    const filePath = import_node_path2.default.resolve(this._storageDir, key);
+    const relative = import_node_path2.default.relative(this._storageDir, filePath);
+    if (!relative || relative.startsWith("..") || import_node_path2.default.isAbsolute(relative)) {
+      throw new Error(`Invalid file key: ${key}`);
+    }
+    return filePath;
   }
   saveFile(key, buffer) {
     const filePath = this._getFilePath(key);
@@ -245,6 +254,7 @@ var FileStore_default = FileStore;
 
 // src/server.ts
 var import_node_http = __toESM(require("http"));
+var import_node_fs3 = __toESM(require("fs"));
 var import_node_crypto2 = __toESM(require("crypto"));
 var import_node_path3 = __toESM(require("path"));
 function createServer(options = {}) {
@@ -369,7 +379,7 @@ function createServer(options = {}) {
         sendJSON(res, 400, { error: "Missing file key" });
         return;
       }
-      if (fileKey.includes("..") || fileKey.startsWith("/")) {
+      if (fileKey.includes("..") || fileKey.startsWith("/") || fileKey.includes("\\") || fileKey.includes("\0") || /^[a-zA-Z]:/.test(fileKey)) {
         sendJSON(res, 400, {
           error: "Invalid file key: Directory traversal not allowed"
         });
@@ -467,7 +477,24 @@ function createServer(options = {}) {
   return { server, db, fileStore, token };
 }
 var server_default = createServer;
-if (typeof process !== "undefined" && process.argv[1] && process.argv[1].endsWith("server.ts")) {
+function resolveRealPath(filePath) {
+  try {
+    return import_node_fs3.default.realpathSync(filePath);
+  } catch {
+    return import_node_path3.default.resolve(filePath);
+  }
+}
+function isDirectExecution() {
+  if (typeof process === "undefined" || !process.argv[1]) return false;
+  if (typeof require !== "undefined" && typeof module !== "undefined") {
+    return require.main === module;
+  }
+  if (typeof __filename === "string") {
+    return resolveRealPath(process.argv[1]) === resolveRealPath(__filename);
+  }
+  return false;
+}
+if (isDirectExecution()) {
   const token = process.env.DB_TOKEN;
   const port = parseInt(process.env.DB_PORT || "3714", 10);
   const host = process.env.DB_HOST || "127.0.0.1";

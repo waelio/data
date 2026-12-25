@@ -28,8 +28,12 @@ export class FileStore extends EventEmitter {
     if (
       !key ||
       typeof key !== 'string' ||
+      key.includes('\0') ||
       key.includes('..') ||
-      key.startsWith('/')
+      key.includes('\\') ||
+      key.startsWith('/') ||
+      /^[a-zA-Z]:/.test(key) ||
+      path.isAbsolute(key)
     ) {
       throw new Error(`Invalid file key: ${key}`)
     }
@@ -37,7 +41,12 @@ export class FileStore extends EventEmitter {
 
   private _getFilePath(key: string) {
     this._validateKey(key)
-    return path.join(this._storageDir, key)
+    const filePath = path.resolve(this._storageDir, key)
+    const relative = path.relative(this._storageDir, filePath)
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new Error(`Invalid file key: ${key}`)
+    }
+    return filePath
   }
 
   public saveFile(key: string, buffer: Buffer): void {

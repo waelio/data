@@ -70,6 +70,10 @@ export class Database extends EventEmitter {
   }
 
   private _save() {
+    const dir = path.dirname(this._filePath)
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true })
+    }
     const json = JSON.stringify(this._data, null, 2)
     const content = this._encryptionKey ? this._encrypt(json) : json
     fs.writeFileSync(this._filePath, content, 'utf8')
@@ -92,7 +96,7 @@ export class Database extends EventEmitter {
   }
 
   private _decrypt(text: string): string {
-    const [ivHex, dataHex] = text.split(':')
+    const [ivHex, dataHex] = text.trim().split(':')
     const iv = Buffer.from(ivHex, 'hex')
     const decipher = crypto.createDecipheriv(
       'aes-256-cbc',

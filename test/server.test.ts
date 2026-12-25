@@ -1,6 +1,6 @@
 'use strict'
 
-import { describe, it, before, after, beforeEach } from 'node:test'
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -61,7 +61,7 @@ describe('Database', () => {
     db = new Database({ filePath: dbPath })
   })
 
-  after(() => {
+  afterEach(() => {
     try {
       if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath)
     } catch (_) { }
@@ -126,6 +126,20 @@ describe('Database', () => {
     assert.equal(db2.get('persist', 'key'), 'hello')
   })
 
+  it('creates missing parent directories when saving', () => {
+    const nestedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'waelio-nested-'))
+    const nestedPath = path.join(nestedDir, 'a', 'b', 'db.json')
+    try {
+      const nestedDb = new Database({ filePath: nestedPath })
+      nestedDb.set('items', 'k1', { ok: true })
+      assert.equal(fs.existsSync(nestedPath), true)
+      const reloaded = new Database({ filePath: nestedPath })
+      assert.deepEqual(reloaded.get('items', 'k1'), { ok: true })
+    } finally {
+      fs.rmSync(nestedDir, { recursive: true, force: true })
+    }
+  })
+
   it('emits "set" and "change" events on set()', (_, done) => {
     let changeCount = 0
     db.once('set', (p) => {
@@ -179,6 +193,11 @@ describe('Database', () => {
       const encDb2 = new Database({ filePath: encPath, encryptionKey: key })
       assert.equal(encDb2.get('secret', 'pw'), 'hunter2')
 
+      // Handles Windows CRLF trailing newlines cleanly
+      fs.writeFileSync(encPath, `${raw}\r\n`, 'utf8')
+      const encDb3 = new Database({ filePath: encPath, encryptionKey: key })
+      assert.equal(encDb3.get('secret', 'pw'), 'hunter2')
+
       fs.unlinkSync(encPath)
     })
 
@@ -198,12 +217,21 @@ describe('createServer', () => {
   let db
   let token
   let port
+  let dbPath
+  let blobsDir
 
   before(async () => {
-    const dbPath = tmpFile()
+    dbPath = tmpFile()
+    blobsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'waelio-data-blobs-'))
     token = crypto.randomBytes(16).toString('hex')
     db = new Database({ filePath: dbPath })
-    const result = createServer({ db, token, port: 0, cors: '*' })
+    const result = createServer({
+      db,
+      token,
+      port: 0,
+      cors: '*',
+      fileStoreOptions: { storageDir: blobsDir },
+    })
     server = result.server
     // Wait for the server to start and discover the actual port
     await new Promise((resolve) => server.once('listening', resolve))
@@ -212,6 +240,12 @@ describe('createServer', () => {
 
   after(() => {
     server.close()
+    try {
+      if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath)
+      if (fs.existsSync(blobsDir)) {
+        fs.rmSync(blobsDir, { recursive: true, force: true })
+      }
+    } catch (_) { }
   })
 
   function req(method, urlPath, body, auth = token) {
@@ -366,6 +400,114 @@ describe('createServer', () => {
     const r = await req('POST', '/files/..%2F..%2Fetc%2Fpasswd', Buffer.from('hack'))
     // Actually the HTTP router parts are decoded by some frameworks, but here we don't decode
     assert.equal(r.status, 400)
+  })
+
+  it('POST /files/:key rejects Windows backslash traversal, UNC paths, drive letters, and null bytes', async () => {
+    const attacks = [
+      '/files/..%5C..%5CWindows%5Cwin.ini',
+      '/files/%5C%5Cserver%5Cshare%5Csecret.txt',
+      '/files/C:%5CWindows%5Cwin.ini',
+      '/files/C:secret.txt',
+      '/files/bad%00file.txt',
+    ]
+    for (const attack of attacks) {
+      const r = await req('POST', attack, Buffer.from('hack'))
+      assert.equal(r.status, 400, `Expected 400 for ${attack}`)
+    }
+  })
+
+  it('POST/GET /files/:key supports nested POSIX subpaths cleanly', async () => {
+    const r = await req('POST', '/files/audio/nested/clip.mp3', Buffer.from('nested-audio'))
+    assert.equal(r.status, 200)
+    const r2 = await req('GET', '/files/audio/nested/clip.mp3')
+    assert.equal(r2.status, 200)
+    assert.equal(r2.body, 'nested-audio')
+    assert.equal(r2.headers['content-type'], 'audio/mpeg')
+  })
+
+  it('GET /events streams SSE change events', async () => {
+    const received = await new Promise((resolve, reject) => {
+      const sseReq = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/events',
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        (res) => {
+          assert.equal(res.statusCode, 200)
+          assert.equal(res.headers['content-type'], 'text/event-stream')
+          let buf = ''
+          res.on('data', (chunk) => {
+            buf += chunk.toString('utf8')
+            if (buf.includes(': connected') && !buf.includes('data:')) {
+              req('POST', '/ssecol/k1', { hello: 'world' }).catch(reject)
+            }
+            const match = buf.match(/data: (.+)\n\n/)
+            if (match) {
+              sseReq.destroy()
+              resolve(JSON.parse(match[1]))
+            }
+          })
+          res.on('error', reject)
+        },
+      )
+      sseReq.on('error', (err) => {
+        if (err.code !== 'ECONNRESET') reject(err)
+      })
+      sseReq.end()
+    })
+
+    assert.equal(received.event, 'set')
+    assert.equal(received.collection, 'ssecol')
+    assert.equal(received.key, 'k1')
+    assert.deepEqual(received.value, { hello: 'world' })
+  })
+
+  it('enforces exact CORS origin allowlist', async () => {
+    const corsDbPath = tmpFile()
+    const corsBlobsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'waelio-cors-blobs-'))
+    const corsResult = createServer({
+      token,
+      port: 0,
+      cors: ['http://localhost:5173', 'https://app.example.com'],
+      dbOptions: { filePath: corsDbPath },
+      fileStoreOptions: { storageDir: corsBlobsDir },
+    })
+    await new Promise((resolve) => corsResult.server.once('listening', resolve))
+    const corsPort = corsResult.server.address().port
+    try {
+      const allowed = await httpRequest({
+        hostname: '127.0.0.1',
+        port: corsPort,
+        path: '/collections',
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Origin: 'http://localhost:5173',
+        },
+      })
+      assert.equal(allowed.status, 200)
+      assert.equal(allowed.headers['access-control-allow-origin'], 'http://localhost:5173')
+
+      const denied = await httpRequest({
+        hostname: '127.0.0.1',
+        port: corsPort,
+        path: '/collections',
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Origin: 'https://evil.example.com',
+        },
+      })
+      assert.equal(denied.status, 200)
+      assert.equal(denied.headers['access-control-allow-origin'], undefined)
+    } finally {
+      corsResult.server.close()
+      fs.rmSync(corsDbPath, { force: true })
+      fs.rmSync(corsBlobsDir, { recursive: true, force: true })
+    }
   })
 
 })

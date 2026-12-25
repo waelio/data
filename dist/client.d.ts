@@ -13,6 +13,7 @@ declare class WaelioCollection {
     private eventSource;
     constructor(collectionName: string, options: WaelioCollectionOptions);
     private initSSE;
+    close(): void;
     private initMessaging;
     private notifyListeners;
     /** Listen to reactive data changes (Local & Remote) */
